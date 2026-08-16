@@ -49,7 +49,7 @@ Key material: under the enforcement layer of 4.3 the operator and viewing keys a
 
 ### 3.2 Settlement pipeline
 
-A backend worker wrapping `createPrivateTransfers` from `@starkware-libs/starknet-privacy-sdk` with three providers: a viewing-key provider (the policy account's key), `ProvingServiceProofProvider` (hosted proving service; self-hosted prover is a supported route for infrastructure teams), and `IndexerDiscoveryProvider` (production discovery, self-hostable from the open-source discovery service). The pipeline runs the confidential branch of the batch scheduler: redeem authorizations, approve, build, prove, submit, confirm, reconcile.
+A backend worker wrapping `createPrivateTransfers` from `@starkware-libs/starknet-privacy-sdk` with three providers: a viewing-key provider (the policy account's key), `ProvingServiceProofProvider` (a hosted proving service if StarkWare offers one — no public endpoint exists today, see section 12 — or the self-hosted prover stack, published as pinned container images, see section 7), and `IndexerDiscoveryProvider` (production discovery, self-hostable from the open-source discovery service). The pipeline runs the confidential branch of the batch scheduler: redeem authorizations, approve, build, prove, submit, confirm, reconcile.
 
 ### 3.3 Merchant registry
 
@@ -103,7 +103,7 @@ In public settlement the merchant is identified by `payTo`; in confidential sett
 
 The commitment field, its computation, the salt derivation, and the client's obligation to sign it are not facilitator middleware behavior; they are normative parts of the extension, defined in 4.4. x402's `extra` is scheme-defined free-form data, so the extension is self-published by Solvador with no upstream approval, merchants producing plain 402 responses without facilitator tooling remain fully supported, and other facilitators are free to adopt it as written.
 
-**Layer 2, TEE-attested settlement (enforcement).** The residual power in layer 1 is that the facilitator alone assembles the transfer list inside the proof. Layer 2 removes that power by moving settlement construction and signing into a trusted execution environment. The operator key and the viewing key are generated inside the enclave and never leave it, so the policy account's signer is the enclave, and the enclave signs a settlement transaction only after checking it against merchant-signed routing entries: at onboarding each merchant signs, with their `merchant_binding_pubkey`, a routing statement mapping that key to their shielded address, and before signing a batch the enclave verifies that every transfer recipient and amount matches the per-merchant sums of the batch's `PaymentCommitted` payments resolved through those merchant-signed routes. A misattributed transfer therefore requires breaking the enclave, not just compromising the facilitator's infrastructure or operators. Proving stays outside the enclave (the proving service is external anyway); the enclave's job is building the action list and gating the signature.
+**Layer 2, TEE-attested settlement (enforcement).** The residual power in layer 1 is that the facilitator alone assembles the transfer list inside the proof. Layer 2 removes that power by moving settlement construction and signing into a trusted execution environment. The operator key and the viewing key are generated inside the enclave and never leave it, so the policy account's signer is the enclave, and the enclave signs a settlement transaction only after checking it against merchant-signed routing entries: at onboarding each merchant signs, with their `merchant_binding_pubkey`, a routing statement mapping that key to their shielded address, and before signing a batch the enclave verifies that every transfer recipient and amount matches the per-merchant sums of the batch's `PaymentCommitted` payments resolved through those merchant-signed routes. A misattributed transfer therefore requires breaking the enclave, not just compromising the facilitator's infrastructure or operators. Proving stays outside the enclave and outside the trust boundary for safety: the enclave signs the invocation before it reaches the prover, and that signature is validated inside the proof's virtual execution, so the returned transaction needs no re-verification against the signed intent (see the prover trust model in 10). The enclave's job is building the action list and gating the signature.
 
 The enclave's code measurement is published with remote attestation so merchants can verify that the key signing settlements is bound to the audited settlement logic, and the attestation reference belongs in merchant-facing documentation next to the policy account address. Dual-vendor attestation (for example AMD SEV-SNP alongside Intel TDX) is an optional hardening step that removes single-manufacturer trust. The costs are stated plainly: a TEE trust assumption replaces facilitator trust, and attestation infrastructure must be operated and kept current. In exchange there is no privacy loss, no merchant-side claiming or proving, and no protocol or pool changes.
 
@@ -136,7 +136,7 @@ The extension text is published by Solvador at a stable URL and versioned there;
 2. Authorizations accumulate for the batch window. Redemption timing is configurable: immediate pull on receipt, or lazy redemption holding signed authorizations until batch close. Lazy redemption cuts the custody window to minutes at the cost of buyer balance risk (an authorization whose account was drained fails at batch close, the same risk class as any deferred-capture scheme); a hybrid redeems micropayments lazily and large payments immediately.
 3. Batch close. The pipeline computes per-merchant totals for confidential-mode merchants and pre-flights each with `discoverRequirement(merchant, token)`, collecting missing channel or subchannel setups. Merchants still unregistered are excluded and flagged.
 4. Redemption and approve. Buyer pulls (if lazy) and `approve(pool, batch_total)` execute from the policy account; the approve must be its own confirmed transaction because `apply_actions` cannot share a transaction with other calls.
-5. Build and prove. With `provingBlockId = currentBlock - 10`, the pipeline builds one batch: explicit setup actions for missing channels, a single `deposit({ amount: batch_total })` with no recipient, one `transfer({ recipient, amount })` per merchant, and `surplusTo(policy_account)` for dust. The proving service executes, screens the deposit, and returns proof plus screening signature.
+5. Build and prove. With `provingBlockId = currentBlock - 10`, the pipeline builds one batch: explicit setup actions for missing channels, a single `deposit({ amount: batch_total })` with no recipient, one `transfer({ recipient, amount })` per merchant, and `surplusTo(policy_account)` for dust. The proving service executes the batch virtually and returns the proof together with the screening attestation, which FPI's cloud function produces and the prover's proof interceptor relays (see 11).
 6. Submit. The policy account submits `apply_actions` with the proof (conditional proof-facts spread, `tip: 0n`), directly or through the AVNU paymaster. On confirmation, the batch total is publicly deposited and every merchant's note exists; notes mature and become spendable roughly 10 blocks (under a minute) later.
 7. Merchants discover notes through their wallet or dashboard and hold, transfer privately, or exit. A single withdraw can pay any public address directly from the pool.
 
@@ -235,8 +235,8 @@ Per batch: `OPEN -> CLOSED -> REDEEMED -> APPROVED -> PROVING -> SUBMITTED -> CO
 
 | Key | Meaning | Initial value |
 | --- | --- | --- |
-| `POOL_ADDRESS` | Mainnet pool | from section 12 |
-| `PROVING_SERVICE_URL` | Hosted prover endpoint | from section 12 |
+| `POOL_ADDRESS` | Mainnet pool | from section 12, verified against the class hash pinned there |
+| `PROVING_SERVICE_URL` | Prover endpoint (hosted or self-hosted) | from section 12 |
 | `INDEXER_URL` | Discovery service (self-hosted) | own deployment |
 | `SETTLEMENT_ASSET` | Settlement token | USDC |
 | `MAX_OPS_PER_TX` | Chunk operation ceiling | 25, remeasured on mainnet |
@@ -256,6 +256,7 @@ Per batch: `OPEN -> CLOSED -> REDEEMED -> APPROVED -> PROVING -> SUBMITTED -> CO
 | Revert on channel setup | Stale registry re-opened a channel | Refresh registry, rebuild without that setup |
 | `CALL_NOT_WHITELISTED` | Pipeline built a non-whitelisted call | Bug; halt and alert, never widen the whitelist ad hoc |
 | Redemption revert at batch close | Buyer balance drained | Mark payment `refunded`/failed, rebuild chunk without it |
+| `-32005` service-busy / HTTP 503 | Transient prover overload or outage | SDK retries these with built-in backoff; pass `{ maxRetries: 0 }` to disable and let the pipeline's journaled retry own the schedule |
 
 ## 7. Operational parameters
 
@@ -265,13 +266,15 @@ Measured or protocol-fixed values, with sources.
 | --- | --- | --- |
 | Operations per proven transaction | ~25 before out-of-gas | Reference repo e2e (`batch-operations.ts`, "max ~25 before OOG"). Budget = 1 deposit + 1 transfer per merchant + setups, so plan ~24 merchants per transaction with pre-opened channels; keep first-time channel setup in onboarding. Execution-resource limit, not proof size; expect increases with roadmap throughput, but 25 is today's planning constant. |
 | Proving time | ~29 s (12-core / 46 GiB reference) | STRK20 docs. Machine-dependent; one proof per batch is the cost model. |
-| Proof validity | 450 blocks from anchor | Pool parameter. At current 2.7–4 s blocks, roughly 20–30 minutes between proof anchor and submission: prove and submit immediately, never prove ahead of time. |
+| Proof validity | 450 blocks from anchor | Pool parameter, confirmed in the reference config (`PROOF_VALIDITY_BLOCKS=450`). At current 2.7–4 s blocks, roughly 20–30 minutes between proof anchor and submission: prove and submit immediately, never prove ahead of time. |
 | Note maturity | 10 blocks (≈ under a minute) | Pool rule. New notes spendable after maturity; makes chunk sequencing nearly free. |
 | Screening attestation freshness | 300 s max age, 60 s future skew | Pool contract v2.0 (`DEPOSITOR_VALIDATION_MAX_AGE`), verified on-chain over `{depositor, issued_at}`. Obtain attestation immediately before submission and refresh on any retry. |
 | Starknet block time | ~2.7–4 s | Post-Grinta mainnet. All block-denominated limits above are minutes-scale. |
 | Batch window | Facilitator's choice | No protocol constraint. Longer windows amortize proof cost and reduce public deposit fingerprints; under lazy redemption they do not extend the custody window. |
 
 Chunking: a batch exceeding the operation ceiling splits into multiple proven transactions (100 merchants = 5 chunks, roughly 3–4 minutes end to end), each with its own approve-then-prove sequence. Size each chunk's deposit exactly so no change note is reused across chunks; if change is reused, wait out note maturity between chunks.
+
+Self-hosting: the prover stack is published as pinned container images — transaction prover, proof interceptor, and discovery service at `PRIVACY-0.14.3-RC.2` on GHCR, with `eqlabs/pathfinder:v0.22.7` as the pinned node — so the self-hosted route in 3.2 is a deployment exercise, not a build-from-source project. Self-hosting does not remove the FPI dependency: the proof interceptor still calls FPI's cloud function for screening (see 11 and section 12, item 1).
 
 ## 8. Implementation notes
 
@@ -284,6 +287,9 @@ Failure modes documented by the SDK, collected here because each silently costs 
 - Persist the `PrivateRegistry` returned by every `execute()` and feed it into the next build with `autoDiscover: { notes: "missing" }`; cursors are provider-specific and must not cross providers.
 - Prefer explicit `.inputs(...)` note selection over `autoSelectNotes` for deterministic reconciliation.
 - Screening failures surface as typed errors (`ScreeningRejected`, `ScreeningUnavailable`) from the proving flow; treat them as distinct operational alerts, not generic proving failures.
+- Distribution: `@starkware-libs/starknet-privacy-sdk` (currently `0.14.3-rc.5`) is published to GitHub Packages (`npm.pkg.github.com`), not the public npm registry; the build needs a scoped `.npmrc` and a GitHub token, including in CI.
+- The proving provider accepts `nodeUrl` only together with `poolAddress` (explicit throw otherwise); the config form in 6.2 sidesteps this by pinning both.
+- Proving and discovery requests can be wrapped in Oblivious HTTP via `ohttp: true | { relayUrl, publicKeyConfig }`. If enabled, pin `publicKeyConfig`: fetching `/ohttp-keys` at runtime is trust-on-first-use. See 11 for why OHTTP is not the answer to prover-side confidentiality here.
 
 ## 9. Merchant onboarding
 
@@ -305,9 +311,11 @@ There are two custody surfaces and they behave very differently.
 2. Lazy redemption bounds the window to redemption plus approve plus proving (~29 s) plus confirmation, a few minutes regardless of how long the batch window is.
 3. Operational guards: per-batch value caps and a circuit breaker halting the pipeline on anomalies.
 
+**Prover: availability and confidentiality trust, never safety.** The proof invocation the SDK sends to the prover is a fully signed v3 invoke transaction — signing happens before the request leaves the pipeline, and the proof's virtual execution validates that signature. A malicious prover therefore cannot redirect recipients, alter amounts, or forge settlements; it can at worst observe, delay, or refuse service. What it observes, and the mitigation, are covered in 11.
+
 Residual risk: an attacker holding both the operator key and the viewing key could redirect in-pool transfer recipients inside a new proof, which the policy account cannot inspect (the actions are opaque to `__validate__`). Under layer 2 of 4.3 both keys live inside the settlement enclave and the enclave refuses to sign transfers that deviate from merchant-signed routes, so this scenario reduces to enclave compromise; value caps remain as defense in depth. A compromised auditor key would break confidentiality but never custody, since viewing keys cannot spend.
 
-The pool itself is outside the facilitator's audit scope: it is formally verified (Lean) and independently audited, and the facilitator's on-chain surface is limited to the policy account.
+The pool itself is outside the facilitator's audit scope: it is formally verified (the reference repo carries the Lean formalization in `lean/`) and independently audited (reports in `docs/audit/`), and the facilitator's on-chain surface is limited to the policy account.
 
 ## 11. Privacy and compliance
 
@@ -315,17 +323,19 @@ The pool itself is outside the facilitator's audit scope: it is formally verifie
 
 **Public, by protocol design:** the policy account's deposits (depositor, token, batch total, timing); merchant withdrawals (recipient, token, amount); registration events; nullifiers (unlinkable without a viewing key). Two behavioral consequences: jitter batch close times, since a fixed cadence is a fingerprint; and advise merchants to exit with partial, round amounts on irregular schedules, heed the SDK's `USER_LINKAGE` warnings, and avoid opening channels and withdrawing in tight succession.
 
-**Compliance.** Two protocol mechanisms, both operated by parties independent of the facilitator. Deposit screening: FPI screens the depositing address and signs every deposit; the pool verifies on-chain; the facilitator's policy account is the single screened depositor for all merchant volume. Selective disclosure: at registration every participant's private viewing key is encrypted to an auditor key set by governance (threshold-capable, held by FPI in a dual-enclave TEE); under lawful process the auditor can decrypt one user's history without exposing anyone else, and cannot spend. For regulated merchants this is a feature: provable auditability without public exposure.
+**Prover-side exposure.** The prover virtually executes the batch and therefore sees every transfer recipient and amount — the full merchant payout list — in the clear. The SDK's Oblivious HTTP support (RFC 9458, enforced in the SDK's own mainnet profile) does not change this: OHTTP hides the request's sender from the gateway, not its content, and the sender is already public here since the policy account is the visible depositor. OHTTP is a wallet-grade mitigation; for a facilitator, the only way to keep the payout list from a third party is the self-hosted prover route (see 7). Until the prover is self-hosted, the trust extended to it is availability and confidentiality only — never safety (see 10).
+
+**Compliance.** Two protocol mechanisms, both operated by parties independent of the facilitator. Deposit screening: the attestation is produced by FPI's cloud function, relayed into the transaction by the prover's proof interceptor as `additional_data.signature = { issued_at, sig_r, sig_s }`, and verified on-chain against the proven deposit's `from_addr`; the facilitator's policy account is the single screened depositor for all merchant volume. Selective disclosure: at registration every participant's private viewing key is encrypted to an auditor key set by governance (threshold-capable, held by FPI in a dual-enclave TEE); under lawful process the auditor can decrypt one user's history without exposing anyone else, and cannot spend. For regulated merchants this is a feature: provable auditability without public exposure.
 
 ## 12. Open items
 
-Resolved by research and reflected above: atomicity model, capacity ceiling, all timing parameters, screening mechanics and freshness, USDC availability (live June 25, 2026), wallet support (Ready X, Xverse live; Xverse Wallet API rolling out), paymaster compatibility (AVNU, native pool support with sponsored-private mode), discovery self-hosting, and custom-account compatibility in principle (docs: smart accounts work out of the box; the repo tests a custom secp256k1 account).
+Resolved by research and reflected above: atomicity model, capacity ceiling, all timing parameters, screening mechanics, freshness, and wire format (attestation from FPI's cloud function, relayed by the proof interceptor, verified against `from_addr`), the prover trust model (the invocation is signed before proving, so a malicious prover cannot redirect or forge — see 10), USDC availability (live June 25, 2026), wallet support (Ready X, Xverse live; Xverse Wallet API rolling out), paymaster compatibility (AVNU, native pool support with sponsored-private mode), discovery and prover self-hosting (pinned images, see 7), and custom-account compatibility in principle (docs: smart accounts work out of the box; the repo tests a custom secp256k1 account). Also noted for later: in-pool DeFi anonymizers (Ekubo swap, Vesu lending) ship with published class hashes in the reference repo, a path to private swap and lending settlement beyond plain payouts.
 
 Remaining, for direct confirmation with StarkWare:
 
-1. **FPI terms for a facilitator-scale depositor**: onboarding, attestation latency and rate limits, and policy for a single account depositing aggregated merchant volume at hourly cadence.
-2. **Hosted proving service production terms**: endpoint, SLA, throughput, pricing, and the path to self-hosting the prover.
-3. **Mainnet pool address and upgrade communication**: the canonical mainnet deployment address, version stability, and how breaking upgrades reach integrators.
+1. **FPI access for a facilitator-scale depositor**: how a self-run proof interceptor deployment is granted access to FPI's cloud function — credentials, rate limits, attestation latency — plus onboarding and policy for a single account depositing aggregated merchant volume at hourly cadence. (The relay path is confirmed in code: the interceptor calls the cloud function even when self-hosted.)
+2. **Hosted proving service production terms**: endpoint, SLA, throughput, pricing — including whether a hosted tier exists at all. Confirmed non-public: the SDK embeds no hosted endpoint (`provingProvider.url` is mandatory), and StarkWare's own demo mainnet config ships `TODO_MAINNET_PROVER_URL`. The self-hosting path is already concrete (section 7); this item decides whether it is the only path.
+3. **Mainnet pool address and upgrade communication**: the canonical mainnet deployment address (also unpublished — the demo mainnet config ships `TODO_MAINNET_POOL_ADDRESS`), version stability, and how breaking upgrades reach integrators. Any address received is verified against the pool class hash `0x52107fadffab71bdcbb6b2ccb68ba3e1b5558d94036538053e159d3076ad633` (`PRIVACY-0.14.3-RC.0`) before deployment proceeds.
 4. **Mainnet operation ceiling**: confirm the ~25-operation limit against current mainnet parameters and its trajectory with roadmap throughput increases.
 
 ## 13. Rollout
